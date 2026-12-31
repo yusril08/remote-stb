@@ -99,6 +99,7 @@ public class MainActivity extends Activity implements TvClient.Listener {
     private EditText keyboardInput;
     private TextView keyboardDeviceLabel;
     private boolean keyboardOpen;
+    private boolean mirrorWasOpen;
     private boolean suppressWatcher;
     private String lastSyncedText = "";
 
@@ -295,6 +296,7 @@ public class MainActivity extends Activity implements TvClient.Listener {
             if (deviceIp == null) { toast("Pilih STB dulu"); return; }
             android.content.Intent intent = new android.content.Intent(
                     this, MirrorActivity.class);
+                mirrorWasOpen = true;
             intent.putExtra("host", deviceIp);
             startActivity(intent);
         });
@@ -457,7 +459,12 @@ public class MainActivity extends Activity implements TvClient.Listener {
     @Override
     protected void onResume() {
         super.onResume();
-        // Back in remote mode: no stray soft keyboard from the mirror screen.
+        // Back from the mirror: go straight to the D-pad, even if the TV
+        // text field auto-opened the keyboard screen behind the mirror.
+        if (mirrorWasOpen) {
+            mirrorWasOpen = false;
+            if (keyboardOpen) hideKeyboardScreen();
+        }
         if (!keyboardOpen) {
             android.view.inputmethod.InputMethodManager imm =
                     (android.view.inputmethod.InputMethodManager)
@@ -646,7 +653,7 @@ public class MainActivity extends Activity implements TvClient.Listener {
     public void onKeyboardRequested(String value, String label) {
         // TV focused a text field: open the live keyboard like Google TV does.
         ui.post(() -> {
-            if (client != null && client.isReady() && !keyboardOpen) {
+            if (client != null && client.isReady() && !keyboardOpen && !mirrorWasOpen) {
                 showKeyboardScreen(value, label);
             }
         });
