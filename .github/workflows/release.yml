@@ -1,0 +1,23 @@
+name: Release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Publish release with APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          APK="release/Remote-STB-${GITHUB_REF_NAME}.apk"
+          gh release create "$GITHUB_REF_NAME" "$APK" \
+            --title "Remote STB $GITHUB_REF_NAME" \
+            --notes "![Tampilan Remote STB](https://raw.githubusercontent.com/yusril08/remote-stb/main/docs/screenshot.jpg)
+
+          Remote Android TV / Google TV mandiri: D-pad, OK, back/home, volume, power, keyboard, dan voice, tanpa membuka aplikasi Google TV.
+
+          Install: unduh APK di bawah, pasang, pastikan HP dan STB satu Wi-Fi, lalu pairing dengan kode 6 karakter di layar STB."

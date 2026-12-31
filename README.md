@@ -13,7 +13,7 @@ Referensi protokol: tronikos/androidtvremote2 (Apache-2.0).
 ## Fitur
 
 - Cari STB otomatis di Wi-Fi yang sama (mDNS `_androidtvremote2._tcp`),
-  plus input IP manual (default terisi 192.168.1.21).
+  plus input IP manual.
 - Pairing dengan kode 6 karakter yang muncul di layar STB.
   Identitas (sertifikat klien) disimpan permanen, jadi koneksi berikutnya
   otomatis tanpa pairing ulang.
