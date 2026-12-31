@@ -46,6 +46,66 @@ final class AdbClient {
         });
     }
 
+    /** Run a shell command on the persistent shell (tap/swipe/keyevent). */
+    void sendCommand(String command) {
+        exec.execute(() -> {
+            try {
+                ensureConnected();
+                ensureShell();
+                writeShell(command + "\n");
+            } catch (Throwable e) {
+                closeQuietly();
+                try { ensureConnected(); ensureShell(); writeShell(command + "\n"); }
+                catch (Throwable e2) { closeQuietly(); }
+            }
+        });
+    }
+
+    interface StreamListener {
+        void onData(byte[] data);
+        void onClosed(String error);
+    }
+
+    private volatile boolean streamStopped;
+
+    /** Blocking: stream H.264 from screenrecord until it ends or stopStream(). */
+    void startScreenStream(StreamListener listener) {
+        streamStopped = false;
+        try {
+            ensureConnected();
+            socket.setSoTimeout(0);
+            int localId = nextLocalId++;
+            String cmd = "exec:screenrecord --size 640x360 --bit-rate 1000000"
+                    + " --output-format=h264 -\0";
+            send(OPEN, localId, 0, cmd.getBytes("UTF-8"));
+            int remoteId = 0;
+            while (!streamStopped) {
+                Packet p = read();
+                if (p.cmd == OKAY) {
+                    remoteId = p.arg0;
+                } else if (p.cmd == WRTE) {
+                    send(OKAY, localId, p.arg0, new byte[0]);
+                    if (p.data.length > 0) listener.onData(p.data);
+                } else if (p.cmd == CLSE) {
+                    break;
+                }
+            }
+            if (remoteId != 0) {
+                try { send(CLSE, localId, remoteId, new byte[0]); } catch (Throwable ignored) {}
+            }
+            listener.onClosed(null);
+        } catch (Throwable e) {
+            listener.onClosed(String.valueOf(e.getMessage()));
+        } finally {
+            closeQuietly();
+        }
+    }
+
+    void stopStream() {
+        streamStopped = true;
+        closeQuietly();
+    }
+
     void sendKeyEvent(int keyCode, boolean longPress) {
         exec.execute(() -> {
             try {

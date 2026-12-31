@@ -20,6 +20,11 @@ Referensi protokol: tronikos/androidtvremote2 (Apache-2.0).
 - D-pad + OK, back, home, mute, volume +/-, power.
   Tekan lama = long-press (mis. volume/D-pad berulang).
 - Keyboard: kirim teks ke STB, Enter, backspace.
+- **Layar STB** (tombol 🖥 Layar): mirror layar STB langsung di HP
+  (H.264 640×360 lewat ADB screenrecord, otomatis menyambung ulang tiap
+  3 menit), ketuk untuk tap, geser untuk swipe, plus D-pad/OK dan
+  Back/Home/Play-Pause di bawahnya. Perlu ADB STB menyala dan diizinkan
+  sekali di TV.
 - Voice: tahan tombol mic, bicara, lepas. Suara HP (PCM 16-bit mono 8 kHz)
   dikirim ke pencarian suara STB. Izin mikrofon diminta saat pertama dipakai.
 

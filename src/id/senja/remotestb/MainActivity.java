@@ -277,6 +277,31 @@ public class MainActivity extends Activity implements TvClient.Listener {
         kb.addView(kbText);
         kb.setOnClickListener(v -> showKeyboardScreen(null, null));
         kbRow.addView(kb);
+        LinearLayout mirror = new LinearLayout(this);
+        mirror.setOrientation(LinearLayout.HORIZONTAL);
+        mirror.setGravity(Gravity.CENTER);
+        GradientDrawable mirrorBg = new GradientDrawable();
+        mirrorBg.setColor(Color.TRANSPARENT);
+        mirrorBg.setCornerRadius(dp(24));
+        mirrorBg.setStroke(dp(1), Color.rgb(0x66, 0x66, 0x6a));
+        mirror.setBackground(mirrorBg);
+        mirror.setPadding(dp(18), dp(9), dp(18), dp(9));
+        TextView mirrorText = new TextView(this);
+        mirrorText.setText("🖥  Layar");
+        mirrorText.setTextColor(Color.WHITE);
+        mirrorText.setTextSize(15);
+        mirror.addView(mirrorText);
+        mirror.setOnClickListener(v -> {
+            if (deviceIp == null) { toast("Pilih STB dulu"); return; }
+            android.content.Intent intent = new android.content.Intent(
+                    this, MirrorActivity.class);
+            intent.putExtra("host", deviceIp);
+            startActivity(intent);
+        });
+        LinearLayout.LayoutParams mirrorLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        mirrorLp.leftMargin = dp(10);
+        kbRow.addView(mirror, mirrorLp);
         LinearLayout.LayoutParams kbRowLp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
         kbRowLp.topMargin = dp(10);

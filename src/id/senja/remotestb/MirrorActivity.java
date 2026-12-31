@@ -1,0 +1,338 @@
+package id.senja.remotestb;
+
+import android.app.Activity;
+import android.graphics.Color;
+import android.graphics.drawable.GradientDrawable;
+import android.media.MediaCodec;
+import android.media.MediaFormat;
+import android.os.Bundle;
+import android.view.Gravity;
+import android.view.MotionEvent;
+import android.view.SurfaceHolder;
+import android.view.SurfaceView;
+import android.view.View;
+import android.view.ViewGroup;
+import android.widget.Button;
+import android.widget.LinearLayout;
+import android.widget.TextView;
+
+import java.nio.ByteBuffer;
+import java.util.ArrayDeque;
+
+/**
+ * Screen mirror + touch control ("scrcpy-lite"): H.264 from the STB's
+ * screenrecord over ADB, decoded with MediaCodec; taps/swipes go back
+ * through ADB input. screenrecord stops after 3 minutes, so the stream
+ * is restarted automatically while this screen is open.
+ */
+public class MirrorActivity extends Activity implements SurfaceHolder.Callback {
+    private static final int VIDEO_W = 640, VIDEO_H = 360;
+    private static final int STB_W = 1920, STB_H = 1080;
+
+    private String host;
+    private AdbClient streamClient;
+    private AdbClient inputClient;
+    private SurfaceView surfaceView;
+    private TextView statusView;
+    private MediaCodec codec;
+    private volatile boolean running;
+    private volatile boolean surfaceReady;
+    private Thread feeder;
+
+    // Annex-B reassembly: bytes accumulate here, complete NAL units are queued.
+    private final ArrayDeque<byte[]> nalQueue = new ArrayDeque<>();
+    private byte[] pending = new byte[0];
+
+    private int dp(int v) { return (int) (v * getResources().getDisplayMetrics().density); }
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        host = getIntent().getStringExtra("host");
+
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setBackgroundColor(Color.rgb(0x14, 0x14, 0x16));
+
+        LinearLayout header = new LinearLayout(this);
+        header.setOrientation(LinearLayout.HORIZONTAL);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        header.setPadding(dp(16), dp(12), dp(16), dp(8));
+        TextView title = new TextView(this);
+        title.setText("🖥  Layar STB");
+        title.setTextColor(Color.WHITE);
+        title.setTextSize(18);
+        title.setTypeface(null, android.graphics.Typeface.BOLD);
+        header.addView(title, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        Button close = pillButton("Tutup");
+        close.setOnClickListener(v -> finish());
+        header.addView(close);
+        root.addView(header);
+
+        statusView = new TextView(this);
+        statusView.setText("Menyambung ke layar STB… kalau muncul dialog izin debugging di TV, pilih Izinkan (centang selalu izinkan).");
+        statusView.setTextColor(Color.rgb(0xAA, 0xAA, 0xB0));
+        statusView.setTextSize(13);
+        statusView.setPadding(dp(16), 0, dp(16), dp(8));
+        root.addView(statusView);
+
+        surfaceView = new SurfaceView(this);
+        surfaceView.getHolder().addCallback(this);
+        int width = getResources().getDisplayMetrics().widthPixels;
+        root.addView(surfaceView, new LinearLayout.LayoutParams(width, width * 9 / 16));
+        surfaceView.setOnTouchListener(this::onSurfaceTouch);
+
+        LinearLayout controls = new LinearLayout(this);
+        controls.setOrientation(LinearLayout.HORIZONTAL);
+        controls.setGravity(Gravity.CENTER);
+        controls.setPadding(dp(12), dp(14), dp(12), dp(12));
+        controls.addView(controlButton("←  Back", () -> input("input keyevent 4")));
+        controls.addView(controlButton("⌂  Home", () -> input("input keyevent 3")));
+        controls.addView(controlButton("⏯  Play/Pause", () -> input("input keyevent 85")));
+        root.addView(controls);
+
+        LinearLayout dpad = new LinearLayout(this);
+        dpad.setOrientation(LinearLayout.HORIZONTAL);
+        dpad.setGravity(Gravity.CENTER);
+        dpad.setPadding(dp(12), 0, dp(12), dp(12));
+        dpad.addView(controlButton("←", () -> input("input keyevent 21")));
+        dpad.addView(controlButton("↑", () -> input("input keyevent 19")));
+        dpad.addView(controlButton("OK", () -> input("input keyevent 23")));
+        dpad.addView(controlButton("↓", () -> input("input keyevent 20")));
+        dpad.addView(controlButton("→", () -> input("input keyevent 22")));
+        root.addView(dpad);
+
+        TextView hint = new TextView(this);
+        hint.setText("Ketuk layar untuk tap, geser untuk swipe di STB.");
+        hint.setTextColor(Color.rgb(0x88, 0x88, 0x90));
+        hint.setTextSize(13);
+        hint.setGravity(Gravity.CENTER);
+        root.addView(hint);
+
+        setContentView(root);
+    }
+
+    private Button pillButton(String text) {
+        Button b = new Button(this);
+        b.setText(text);
+        b.setAllCaps(false);
+        b.setTextColor(Color.WHITE);
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(Color.rgb(0x2C, 0x2C, 0x30));
+        bg.setCornerRadius(dp(20));
+        b.setBackground(bg);
+        return b;
+    }
+
+    private Button controlButton(String text, Runnable action) {
+        Button b = pillButton(text);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(52), 1);
+        lp.setMargins(dp(4), 0, dp(4), 0);
+        b.setLayoutParams(lp);
+        b.setOnClickListener(v -> action.run());
+        return b;
+    }
+
+    private float downX, downY;
+    private long downAt;
+
+    private boolean onSurfaceTouch(View v, MotionEvent e) {
+        float scaleX = (float) STB_W / v.getWidth();
+        float scaleY = (float) STB_H / v.getHeight();
+        int x = (int) (e.getX() * scaleX);
+        int y = (int) (e.getY() * scaleY);
+        switch (e.getAction()) {
+            case MotionEvent.ACTION_DOWN:
+                downX = x; downY = y; downAt = System.currentTimeMillis();
+                return true;
+            case MotionEvent.ACTION_UP:
+                long dur = Math.max(50, System.currentTimeMillis() - downAt);
+                float dist = Math.abs(x - downX) + Math.abs(y - downY);
+                if (dist < 24 && dur < 400) {
+                    input("input tap " + x + " " + y);
+                } else {
+                    input("input swipe " + (int) downX + " " + (int) downY
+                            + " " + x + " " + y + " " + Math.min(dur, 1500));
+                }
+                return true;
+        }
+        return false;
+    }
+
+    private void input(String command) {
+        if (inputClient != null) inputClient.sendCommand(command);
+    }
+
+    @Override
+    public void surfaceCreated(SurfaceHolder holder) {
+        surfaceReady = true;
+        startMirror();
+    }
+
+    @Override
+    public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {}
+
+    @Override
+    public void surfaceDestroyed(SurfaceHolder holder) {
+        surfaceReady = false;
+        stopMirror();
+    }
+
+    private void startMirror() {
+        if (running || host == null) {
+            if (host == null) statusView.setText("STB belum dipilih.");
+            return;
+        }
+        running = true;
+        new Thread(() -> {
+            try {
+                Identity identity = Identity.loadOrCreate(this);
+                inputClient = new AdbClient(identity, host);
+                inputClient.warmUp();
+                startCodec();
+                streamLoop(identity);
+            } catch (Throwable e) {
+                runOnUiThread(() -> statusView.setText(
+                        "Gagal membuka layar: " + e.getMessage()
+                        + " (pastikan ADB STB menyala dan sudah diizinkan)"));
+            }
+        }, "mirror").start();
+    }
+
+    private void streamLoop(Identity identity) {
+        while (running && surfaceReady) {
+            streamClient = new AdbClient(identity, host);
+            final boolean[] gotData = {false};
+            streamClient.startScreenStream(new AdbClient.StreamListener() {
+                @Override public void onData(byte[] data) {
+                    if (!gotData[0]) {
+                        gotData[0] = true;
+                        runOnUiThread(() -> statusView.setText(
+                                "Terhubung — ketuk/geser layar untuk mengontrol STB."));
+                    }
+                    feed(data);
+                }
+                @Override public void onClosed(String error) {}
+            });
+            // startScreenStream blocks until the stream ends (max ~3 min).
+            if (running && surfaceReady) {
+                runOnUiThread(() -> statusView.setText("Menyambung ulang layar…"));
+                try { Thread.sleep(600); } catch (InterruptedException ignored) {}
+                restartCodec();
+            }
+        }
+    }
+
+    private void stopMirror() {
+        running = false;
+        if (streamClient != null) streamClient.stopStream();
+        stopCodec();
+    }
+
+    @Override
+    protected void onDestroy() {
+        stopMirror();
+        super.onDestroy();
+    }
+
+    // ---------- H.264 decoding ----------
+
+    private void startCodec() throws Exception {
+        codec = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_AVC);
+        MediaFormat format = MediaFormat.createVideoFormat(
+                MediaFormat.MIMETYPE_VIDEO_AVC, VIDEO_W, VIDEO_H);
+        codec.configure(format, surfaceView.getHolder().getSurface(), null, 0);
+        codec.start();
+        feeder = new Thread(this::drainLoop, "mirror-drain");
+        feeder.setDaemon(true);
+        feeder.start();
+    }
+
+    private void restartCodec() {
+        stopCodec();
+        synchronized (nalQueue) { nalQueue.clear(); pending = new byte[0]; }
+        if (running && surfaceReady) {
+            try { startCodec(); } catch (Throwable ignored) {}
+        }
+    }
+
+    private void stopCodec() {
+        MediaCodec c = codec;
+        codec = null;
+        if (c != null) {
+            try { c.stop(); } catch (Throwable ignored) {}
+            try { c.release(); } catch (Throwable ignored) {}
+        }
+    }
+
+    /** Split the Annex-B stream into NAL units and queue them for the codec. */
+    private void feed(byte[] data) {
+        synchronized (nalQueue) {
+            byte[] merged = new byte[pending.length + data.length];
+            System.arraycopy(pending, 0, merged, 0, pending.length);
+            System.arraycopy(data, 0, merged, pending.length, data.length);
+            int start = findStartCode(merged, 0);
+            if (start < 0) { pending = merged; return; }
+            int pos = start;
+            while (true) {
+                int next = findStartCode(merged, pos + 3);
+                if (next < 0) break;
+                byte[] nal = new byte[next - pos];
+                System.arraycopy(merged, pos, nal, 0, nal.length);
+                nalQueue.add(nal);
+                pos = next;
+            }
+            pending = new byte[merged.length - pos];
+            System.arraycopy(merged, pos, pending, 0, pending.length);
+            nalQueue.notifyAll();
+        }
+    }
+
+    private static int findStartCode(byte[] b, int from) {
+        for (int i = Math.max(0, from); i + 2 < b.length; i++) {
+            if (b[i] == 0 && b[i + 1] == 0 && b[i + 2] == 1) {
+                return (i > 0 && b[i - 1] == 0) ? i - 1 : i;
+            }
+        }
+        return -1;
+    }
+
+    private void drainLoop() {
+        MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
+        while (running) {
+            MediaCodec c = codec;
+            if (c == null) {
+                try { Thread.sleep(100); } catch (InterruptedException ignored) {}
+                continue;
+            }
+            try {
+                int inIndex = c.dequeueInputBuffer(10000);
+                if (inIndex >= 0) {
+                    byte[] nal;
+                    synchronized (nalQueue) {
+                        while (nalQueue.isEmpty() && running && codec == c) nalQueue.wait(200);
+                        nal = nalQueue.poll();
+                    }
+                    ByteBuffer input = c.getInputBuffer(inIndex);
+                    if (nal != null && input != null) {
+                        input.clear();
+                        input.put(nal, 0, Math.min(nal.length, input.capacity()));
+                        c.queueInputBuffer(inIndex, 0,
+                                Math.min(nal.length, input.capacity()),
+                                System.nanoTime() / 1000, 0);
+                    } else {
+                        c.queueInputBuffer(inIndex, 0, 0, 0, 0);
+                    }
+                }
+                int outIndex;
+                while ((outIndex = c.dequeueOutputBuffer(info, 0)) >= 0) {
+                    c.releaseOutputBuffer(outIndex, true);
+                }
+            } catch (Throwable e) {
+                if (!running) return;
+                try { Thread.sleep(200); } catch (InterruptedException ignored) {}
+            }
+        }
+    }
+}
