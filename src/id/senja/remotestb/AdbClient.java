@@ -75,7 +75,7 @@ final class AdbClient {
             ensureConnected();
             socket.setSoTimeout(0);
             int localId = nextLocalId++;
-            String cmd = "exec:screenrecord --size 1280x720 --bit-rate 2000000"
+            String cmd = "exec:screenrecord --size 1280x720 --bit-rate 1200000"
                     + " --output-format=h264 -\0";
             send(OPEN, localId, 0, cmd.getBytes("UTF-8"));
             int remoteId = 0;

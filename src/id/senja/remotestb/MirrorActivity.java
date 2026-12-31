@@ -295,6 +295,11 @@ public class MirrorActivity extends Activity implements SurfaceHolder.Callback {
         codec = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_AVC);
         MediaFormat format = MediaFormat.createVideoFormat(
                 MediaFormat.MIMETYPE_VIDEO_AVC, VIDEO_W, VIDEO_H);
+        // Low-latency decode: don't let the codec buffer frames.
+        if (android.os.Build.VERSION.SDK_INT >= 30)
+            format.setInteger(MediaFormat.KEY_LOW_LATENCY, 1);
+        format.setInteger(MediaFormat.KEY_PRIORITY, 0);
+        format.setFloat(MediaFormat.KEY_OPERATING_RATE, 60f);
         codec.configure(format, surfaceView.getHolder().getSurface(), null, 0);
         codec.start();
         feeder = new Thread(this::drainLoop, "mirror-drain");
@@ -342,6 +347,13 @@ public class MirrorActivity extends Activity implements SurfaceHolder.Callback {
         }
     }
 
+    private static int nalType(byte[] nal) {
+        int i = 0;
+        while (i < nal.length && nal[i] == 0) i++;
+        if (i >= nal.length || nal[i] != 1 || i + 1 >= nal.length) return -1;
+        return nal[i + 1] & 0x1f;
+    }
+
     private static int findStartCode(byte[] b, int from) {
         for (int i = Math.max(0, from); i + 2 < b.length; i++) {
             if (b[i] == 0 && b[i + 1] == 0 && b[i + 2] == 1) {
@@ -362,17 +374,40 @@ public class MirrorActivity extends Activity implements SurfaceHolder.Callback {
             try {
                 int inIndex = c.dequeueInputBuffer(10000);
                 if (inIndex >= 0) {
-                    byte[] nal;
+                    java.util.List<byte[]> batch = new java.util.ArrayList<>();
                     synchronized (nalQueue) {
                         while (nalQueue.isEmpty() && running && codec == c) nalQueue.wait(200);
-                        nal = nalQueue.poll();
+                        // If we fell behind, skip to the newest keyframe
+                        // instead of playing stale frames (the main lag source).
+                        if (nalQueue.size() > 90) {
+                            java.util.List<byte[]> all = new java.util.ArrayList<>(nalQueue);
+                            nalQueue.clear();
+                            int idr = -1;
+                            for (int i = all.size() - 1; i >= 0; i--) {
+                                if (nalType(all.get(i)) == 5) { idr = i; break; }
+                            }
+                            if (idr >= 0) {
+                                for (int i = Math.max(0, idr - 2); i < all.size(); i++)
+                                    nalQueue.add(all.get(i));
+                            } else {
+                                nalQueue.addAll(all.subList(
+                                        Math.max(0, all.size() - 30), all.size()));
+                            }
+                        }
+                        while (!nalQueue.isEmpty() && batch.size() < 24)
+                            batch.add(nalQueue.poll());
                     }
                     ByteBuffer input = c.getInputBuffer(inIndex);
-                    if (nal != null && input != null) {
+                    if (!batch.isEmpty() && input != null) {
                         input.clear();
-                        input.put(nal, 0, Math.min(nal.length, input.capacity()));
-                        c.queueInputBuffer(inIndex, 0,
-                                Math.min(nal.length, input.capacity()),
+                        int written = 0;
+                        for (byte[] nal : batch) {
+                            int n = Math.min(nal.length, input.capacity() - written);
+                            if (n <= 0) break;
+                            input.put(nal, 0, n);
+                            written += n;
+                        }
+                        c.queueInputBuffer(inIndex, 0, written,
                                 System.nanoTime() / 1000, 0);
                     } else {
                         c.queueInputBuffer(inIndex, 0, 0, 0, 0);
