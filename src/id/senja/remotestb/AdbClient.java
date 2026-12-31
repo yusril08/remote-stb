@@ -166,6 +166,7 @@ final class AdbClient {
             send(AUTH, 2, 0, cipher.doFinal(digestInfo));
             p = read();
             if (p.cmd == AUTH) { // not authorized yet: send public key, TV shows Allow dialog
+                report("Menunggu izin debugging di TV — pilih Izinkan (centang selalu izinkan)…");
                 send(AUTH, 3, 0, (encodePubKey(identity.publicKey()) + " remotestb@phone\0").getBytes("UTF-8"));
                 socket.setSoTimeout(60000);
                 p = read();

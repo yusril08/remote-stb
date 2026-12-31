@@ -70,7 +70,9 @@ public class MainActivity extends Activity implements TvClient.Listener {
     private boolean foreground;
     private int reconnectAttempts;
     private final Runnable reconnectTask = () -> {
-        if (deviceIp != null && (client == null || !client.isReady())) {
+        // Never reconnect over a pending pairing: connectRemote() closes the
+        // pairing client, so the code on the TV disappears before entry.
+        if (!pairingInProgress && deviceIp != null && (client == null || !client.isReady())) {
             setStatus("Menghubungkan ulang ke STB…");
             connectRemote(deviceIp, deviceName);
         }
@@ -81,7 +83,7 @@ public class MainActivity extends Activity implements TvClient.Listener {
     private int clientGen;
     private final Runnable watchdogTask = new Runnable() {
         @Override public void run() {
-            if (identity != null && deviceIp != null
+            if (!pairingInProgress && identity != null && deviceIp != null
                     && (client == null || !client.isReady())
                     && System.currentTimeMillis() - lastConnectAt > 4000) {
                 reconnectTask.run();
@@ -486,7 +488,7 @@ public class MainActivity extends Activity implements TvClient.Listener {
             adbClient.setListener(this::toast);
             adbClient.warmUp();
         }
-        if (identity != null && deviceIp != null
+        if (!pairingInProgress && identity != null && deviceIp != null
                 && (client == null || !client.isReady())) {
             connecting = false;
             lastConnectAt = 0;
@@ -567,6 +569,7 @@ public class MainActivity extends Activity implements TvClient.Listener {
     }
 
     private void connectRemote(String ip, String name) {
+        if (pairingInProgress) return;
         if (connecting && ip.equals(deviceIp)
                 && System.currentTimeMillis() - lastConnectAt < 8000) return;
         connecting = true;
@@ -586,6 +589,7 @@ public class MainActivity extends Activity implements TvClient.Listener {
         deviceLabel.setText(name);
         prefs.edit().putString("ip", ip).putString("name", name).apply();
         pairingInProgress = true;
+        ui.removeCallbacks(reconnectTask);
         newClient(ip);
         client.startPairing();
       } catch (Throwable e) {

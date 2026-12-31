@@ -305,19 +305,28 @@ public class MirrorActivity extends Activity implements SurfaceHolder.Callback {
     }
 
     /** Poll the STB: when a text field opens there, pop our keyboard up. */
+    private boolean imeWatchStarted;
+
     private void watchTextField(Identity identity) {
+        if (imeWatchStarted) return;
+        imeWatchStarted = true;
         new Thread(() -> {
             boolean last = false;
+            AdbClient watcher = new AdbClient(identity, host);
             while (running) {
-                String out = new AdbClient(identity, host).shellOutput(
+                String out = watcher.shellOutput(
                         "dumpsys input_method | grep mInputShown");
                 boolean shown = out.contains("mInputShown=true");
                 if (shown != last) {
                     last = shown;
                     showKeyboardBar(shown);
                 }
-                try { Thread.sleep(1500); } catch (InterruptedException ignored) {}
+                // Empty output usually means ADB is not authorized yet;
+                // poll slowly then so we don't flood the TV with Allow dialogs.
+                try { Thread.sleep(out.isEmpty() ? 10000 : 1500); }
+                catch (InterruptedException ignored) {}
             }
+            imeWatchStarted = false;
         }, "ime-watch").start();
     }
 
@@ -350,8 +359,10 @@ public class MirrorActivity extends Activity implements SurfaceHolder.Callback {
             try {
                 Identity identity = Identity.loadOrCreate(this);
                 inputClient = new AdbClient(identity, host);
-                inputClient.warmUp();
-                watchTextField(identity);
+                // No warmUp()/watchTextField() yet: parallel ADB connections
+                // each trigger an Allow dialog on the TV. The stream below is
+                // the single authorization attempt; the IME watcher starts
+                // once frames arrive (i.e. ADB is authorized).
                 startCodec();
                 streamLoop(identity);
             } catch (Throwable e) {
@@ -365,11 +376,13 @@ public class MirrorActivity extends Activity implements SurfaceHolder.Callback {
     private void streamLoop(Identity identity) {
         while (running && surfaceReady) {
             streamClient = new AdbClient(identity, host);
+            streamClient.setListener(msg -> runOnUiThread(() -> statusView.setText(msg)));
             final boolean[] gotData = {false};
             streamClient.startScreenStream(new AdbClient.StreamListener() {
                 @Override public void onData(byte[] data) {
                     if (!gotData[0]) {
                         gotData[0] = true;
+                        watchTextField(identity);
                         runOnUiThread(() -> statusView.setText(
                                 "Terhubung — ketuk/geser layar untuk mengontrol STB."));
                     }
@@ -379,8 +392,12 @@ public class MirrorActivity extends Activity implements SurfaceHolder.Callback {
             });
             // startScreenStream blocks until the stream ends (max ~3 min).
             if (running && surfaceReady) {
-                runOnUiThread(() -> statusView.setText("Menyambung ulang layar…"));
-                try { Thread.sleep(600); } catch (InterruptedException ignored) {}
+                runOnUiThread(() -> statusView.setText(gotData[0]
+                        ? "Menyambung ulang layar…"
+                        : "Belum terhubung — pastikan ADB STB menyala dan izin debugging di TV disetujui. Mencoba lagi…"));
+                // Back off harder when we never got frames (likely waiting on
+                // ADB authorization) to avoid flooding the TV with dialogs.
+                try { Thread.sleep(gotData[0] ? 600 : 5000); } catch (InterruptedException ignored) {}
                 restartCodec();
             }
         }

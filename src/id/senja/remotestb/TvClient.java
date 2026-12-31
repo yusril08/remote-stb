@@ -187,7 +187,6 @@ final class TvClient {
                 s.setKeepAlive(true);
                 socket = s;
                 out = s.getOutputStream();
-                startPingThread();
                 readRemoteLoop(s.getInputStream());
             } catch (Throwable e) {
                 Log.d("RemoteSTB","connect fail closed="+closed+" "+describe(e)); if (!closed) listener.onDisconnected("Tidak bisa terhubung: " + describe(e));
@@ -195,22 +194,9 @@ final class TvClient {
         }, "remote").start();
     }
 
-    /** Periodic ping so the TV does not drop the idle connection. */
-    private void startPingThread() {
-        new Thread(() -> {
-            int val = 1;
-            while (!closed && socket != null && !socket.isClosed()) {
-                try {
-                    Thread.sleep(15000);
-                    if (closed || !remoteReady) continue;
-                    send(new Proto.Writer().messageField(8,
-                            new Proto.Writer().varintField(1, val++)).toByteArray());
-                } catch (Throwable e) {
-                    return;
-                }
-            }
-        }, "ping").start();
-    }
+    // No client-initiated ping: the TV sends remote_ping_request (field 8)
+    // and we answer with field 9 in readRemoteLoop. Sending field 8 from the
+    // client made the TV drop the connection roughly every 15 seconds.
 
     private void readRemoteLoop(InputStream in) throws Exception {
         byte[] raw;
