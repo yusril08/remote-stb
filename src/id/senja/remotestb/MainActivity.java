@@ -457,6 +457,16 @@ public class MainActivity extends Activity implements TvClient.Listener {
     @Override
     protected void onResume() {
         super.onResume();
+        // Back in remote mode: no stray soft keyboard from the mirror screen.
+        if (!keyboardOpen) {
+            android.view.inputmethod.InputMethodManager imm =
+                    (android.view.inputmethod.InputMethodManager)
+                            getSystemService(INPUT_METHOD_SERVICE);
+            View focus = getCurrentFocus();
+            if (imm != null && focus != null)
+                imm.hideSoftInputFromWindow(focus.getWindowToken(), 0);
+            if (mainView != null) mainView.requestFocus();
+        }
         foreground = true;
         // The TV drops idle remote connections while the app is in the
         // background; reconnect right away instead of showing disconnected.

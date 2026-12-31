@@ -393,6 +393,19 @@ public class MirrorActivity extends Activity implements SurfaceHolder.Callback {
     }
 
     @Override
+    protected void onPause() {
+        // Leaving the mirror (back to remote mode): keyboard must go too.
+        keyboardAutoShown = false;
+        if (keyboardBar != null) keyboardBar.setVisibility(View.GONE);
+        android.view.inputmethod.InputMethodManager imm =
+                (android.view.inputmethod.InputMethodManager)
+                        getSystemService(INPUT_METHOD_SERVICE);
+        if (imm != null && keyboardInput != null)
+            imm.hideSoftInputFromWindow(keyboardInput.getWindowToken(), 0);
+        super.onPause();
+    }
+
+    @Override
     protected void onDestroy() {
         stopMirror();
         super.onDestroy();
