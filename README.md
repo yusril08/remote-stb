@@ -20,11 +20,12 @@ Referensi protokol: tronikos/androidtvremote2 (Apache-2.0).
 - D-pad + OK, back, home, mute, volume +/-, power.
   Tekan lama = long-press (mis. volume/D-pad berulang).
 - Keyboard: kirim teks ke STB, Enter, backspace.
-- **Layar STB** (tombol 🖥 Layar): mirror layar STB langsung di HP
-  (H.264 1280×720 lewat ADB screenrecord, otomatis menyambung ulang tiap
-  3 menit), ketuk untuk tap, geser untuk swipe, plus D-pad/OK dan
-  Back/Home/Play-Pause di bawahnya. Perlu ADB STB menyala dan diizinkan
-  sekali di TV.
+- **Layar STB** (tombol 🖥 Layar): mirror layar STB langsung di HP memakai
+  **scrcpy-server asli** (versi 5.2, dibundel di APK dan di-push ke STB
+  lewat ADB; H.264 1280×720, 4 Mbps, sampai 60 fps, tanpa restart berkala).
+  Sentuhan dikirim real-time (down/move/up) lewat socket kontrol scrcpy,
+  begitu juga tombol D-pad/OK, Back/Home/Play-Pause, dan teks keyboard.
+  Perlu ADB STB menyala dan diizinkan sekali di TV.
 - Voice: tahan tombol mic, bicara, lepas. Suara HP (PCM 16-bit mono 8 kHz)
   dikirim ke pencarian suara STB. Izin mikrofon diminta saat pertama dipakai.
 
@@ -63,7 +64,8 @@ export PATH=$JAVA_HOME/bin:$PATH
 mkdir -p build/test
 javac -encoding UTF-8 -d build/test \
   src/id/senja/remotestb/Proto.java src/id/senja/remotestb/CertGen.java \
-  src/id/senja/remotestb/PairingSecret.java test/id/senja/remotestb/TestMain.java
+  src/id/senja/remotestb/PairingSecret.java \
+  src/id/senja/remotestb/ScrcpyProtocol.java test/id/senja/remotestb/TestMain.java
 java -cp build/test id.senja.remotestb.TestMain
 ```
 
@@ -76,4 +78,21 @@ java -cp build/test id.senja.remotestb.TestMain
 - `src/id/senja/remotestb/Identity.java` — identitas klien persisten
 - `src/id/senja/remotestb/PairingSecret.java` — hash rahasia pairing
 - `src/id/senja/remotestb/RemoteViews.java` — D-pad & tombol ikon
+- `src/id/senja/remotestb/MirrorActivity.java` — UI mirror layar STB + decoder H.264
+- `src/id/senja/remotestb/ScrcpySession.java` — sesi scrcpy-server (push, launch, stream video/kontrol)
+- `src/id/senja/remotestb/ScrcpyProtocol.java` — format protokol scrcpy 5.2 (parser video, pesan kontrol)
+- `src/id/senja/remotestb/AdbClient.java` — klien ADB minimal (shell, exec, sync push, stream)
+- `assets/scrcpy-server-v5.2` — binary scrcpy-server resmi yang dibundel
+
+## Atribusi
+
+Mirror layar memakai **scrcpy-server 5.2** dari
+[Genymobile/scrcpy](https://github.com/Genymobile/scrcpy/releases/tag/v5.2),
+© Romain Vimont dan kontributor scrcpy, berlisensi
+[Apache License 2.0](LICENSE-scrcpy.txt). Binary `assets/scrcpy-server-v5.2`
+adalah aset rilis resmi tanpa modifikasi
+(SHA-256 `24c077cb675b72adfa759e9d46a561585201a999fba172e196de85c71aae7e56`,
+sesuai `SHA256SUMS.txt` bertanda tangan GPG pada rilis tersebut).
+Protokol scrcpy bersifat internal dan berubah antarversi, jadi client di
+aplikasi ini hanya kompatibel dengan server versi yang sama persis (5.2).
 - Package: `id.senja.remotestb`, min SDK 26, target SDK 34.

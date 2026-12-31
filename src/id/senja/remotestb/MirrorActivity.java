@@ -21,17 +21,21 @@ import java.nio.ByteBuffer;
 import java.util.ArrayDeque;
 
 /**
- * Screen mirror + touch control ("scrcpy-lite"): H.264 from the STB's
- * screenrecord over ADB, decoded with MediaCodec; taps/swipes go back
- * through ADB input. screenrecord stops after 3 minutes, so the stream
- * is restarted automatically while this screen is open.
+ * Screen mirror + touch control backed by the real scrcpy-server
+ * (pinned version, pushed to the STB over ADB; see ScrcpySession).
+ * H.264 is decoded with MediaCodec; touch/key/text go back over the
+ * scrcpy control socket in real time. The old ADB {@code input ...}
+ * shell commands remain only as a fallback while the control socket
+ * is not ready yet.
  */
 public class MirrorActivity extends Activity implements SurfaceHolder.Callback {
-    private static final int VIDEO_W = 1280, VIDEO_H = 720;
-    private static final int STB_W = 1920, STB_H = 1080;
+    private static final int DEFAULT_VIDEO_W = 1280, DEFAULT_VIDEO_H = 720;
 
     private String host;
-    private AdbClient streamClient;
+    private volatile ScrcpySession session;
+    private byte[] serverBinary;
+    /** Actual video stream size from the scrcpy session packet. */
+    private volatile int streamW = DEFAULT_VIDEO_W, streamH = DEFAULT_VIDEO_H;
     private AdbClient inputClient;
     private SurfaceView surfaceView;
     private TextView statusView;
@@ -44,9 +48,21 @@ public class MirrorActivity extends Activity implements SurfaceHolder.Callback {
     private volatile boolean surfaceReady;
     private Thread feeder;
 
-    // Annex-B reassembly: bytes accumulate here, complete NAL units are queued.
-    private final ArrayDeque<byte[]> nalQueue = new ArrayDeque<>();
-    private byte[] pending = new byte[0];
+    // Access units from scrcpy, queued for the decoder feeder thread.
+    private static final class Frame {
+        final byte[] data;
+        final boolean config;
+        final boolean keyFrame;
+        final long ptsUs;
+        Frame(byte[] data, boolean config, boolean keyFrame, long ptsUs) {
+            this.data = data;
+            this.config = config;
+            this.keyFrame = keyFrame;
+            this.ptsUs = ptsUs;
+        }
+    }
+    private final ArrayDeque<Frame> frameQueue = new ArrayDeque<>();
+    private int codecW = DEFAULT_VIDEO_W, codecH = DEFAULT_VIDEO_H;
 
     private int dp(int v) { return (int) (v * getResources().getDisplayMetrics().density); }
 
@@ -113,7 +129,7 @@ public class MirrorActivity extends Activity implements SurfaceHolder.Callback {
         enterLp.setMargins(dp(8), 0, 0, 0);
         enter.setLayoutParams(enterLp);
         enter.setPadding(dp(18), 0, dp(18), 0);
-        enter.setOnClickListener(v -> input("input keyevent 66"));
+        enter.setOnClickListener(v -> sendKey(66));
         keyboardBar.addView(enter);
         root.addView(keyboardBar);
         keyboardInput.addTextChangedListener(new android.text.TextWatcher() {
@@ -126,18 +142,14 @@ public class MirrorActivity extends Activity implements SurfaceHolder.Callback {
                 while (prefix < Math.min(now.length(), lastTyped.length())
                         && now.charAt(prefix) == lastTyped.charAt(prefix)) prefix++;
                 int deletions = lastTyped.length() - prefix;
-                if (deletions > 0) {
-                    StringBuilder cmd = new StringBuilder("input keyevent");
-                    for (int i = 0; i < deletions; i++) cmd.append(" 67");
-                    input(cmd.toString());
-                }
+                for (int i = 0; i < deletions; i++) sendKey(67);
                 String added = now.substring(prefix);
-                if (!added.isEmpty()) input("input text " + shellQuote(added));
+                if (!added.isEmpty()) sendText(added);
                 lastTyped = now;
             }
         });
         keyboardInput.setOnEditorActionListener((v, actionId, event) -> {
-            input("input keyevent 66");
+            sendKey(66);
             return true;
         });
 
@@ -145,9 +157,9 @@ public class MirrorActivity extends Activity implements SurfaceHolder.Callback {
         controls.setOrientation(LinearLayout.HORIZONTAL);
         controls.setGravity(Gravity.CENTER);
         controls.setPadding(dp(12), dp(14), dp(12), dp(12));
-        controls.addView(controlButton("←  Back", () -> input("input keyevent 4")));
-        controls.addView(controlButton("⌂  Home", () -> input("input keyevent 3")));
-        controls.addView(controlButton("⏯  Play/Pause", () -> input("input keyevent 85")));
+        controls.addView(controlButton("←  Back", () -> sendKey(4)));
+        controls.addView(controlButton("⌂  Home", () -> sendKey(3)));
+        controls.addView(controlButton("⏯  Play/Pause", () -> sendKey(85)));
         root.addView(controls);
 
         LinearLayout dpad = new LinearLayout(this);
@@ -155,13 +167,13 @@ public class MirrorActivity extends Activity implements SurfaceHolder.Callback {
         dpad.setGravity(Gravity.CENTER);
         dpad.setPadding(0, dp(6), 0, dp(10));
         dpad.addView(dpadRow(spacer(),
-                roundButton("↑", false, () -> input("input keyevent 19")), spacer()));
+                roundButton("↑", false, () -> sendKey(19)), spacer()));
         dpad.addView(dpadRow(
-                roundButton("←", false, () -> input("input keyevent 21")),
-                roundButton("OK", true, () -> input("input keyevent 23")),
-                roundButton("→", false, () -> input("input keyevent 22"))));
+                roundButton("←", false, () -> sendKey(21)),
+                roundButton("OK", true, () -> sendKey(23)),
+                roundButton("→", false, () -> sendKey(22))));
         dpad.addView(dpadRow(spacer(),
-                roundButton("↓", false, () -> input("input keyevent 20")), spacer()));
+                roundButton("↓", false, () -> sendKey(20)), spacer()));
         root.addView(dpad);
 
         TextView hint = new TextView(this);
@@ -247,28 +259,57 @@ public class MirrorActivity extends Activity implements SurfaceHolder.Callback {
 
     private float downX, downY;
     private long downAt;
+    private int activePointerId = -1;
 
     private boolean onSurfaceTouch(View v, MotionEvent e) {
-        float scaleX = (float) STB_W / v.getWidth();
-        float scaleY = (float) STB_H / v.getHeight();
-        int x = (int) (e.getX() * scaleX);
-        int y = (int) (e.getY() * scaleY);
-        switch (e.getAction()) {
+        // Scale to video-stream pixels; the server maps them to the display.
+        int x = clamp((int) (e.getX() * streamW / Math.max(1, v.getWidth())), 0, streamW - 1);
+        int y = clamp((int) (e.getY() * streamH / Math.max(1, v.getHeight())), 0, streamH - 1);
+        ScrcpySession s = session;
+        switch (e.getActionMasked()) {
             case MotionEvent.ACTION_DOWN:
                 downX = x; downY = y; downAt = System.currentTimeMillis();
-                return true;
-            case MotionEvent.ACTION_UP:
-                long dur = Math.max(50, System.currentTimeMillis() - downAt);
-                float dist = Math.abs(x - downX) + Math.abs(y - downY);
-                if (dist < 24 && dur < 400) {
-                    input("input tap " + x + " " + y);
-                } else {
-                    input("input swipe " + (int) downX + " " + (int) downY
-                            + " " + x + " " + y + " " + Math.min(dur, 1500));
+                activePointerId = e.getPointerId(0);
+                if (s != null && s.isControlReady()) {
+                    s.injectTouch(ScrcpyProtocol.ACTION_DOWN, x, y, streamW, streamH);
                 }
                 return true;
+            case MotionEvent.ACTION_MOVE:
+                if (s != null && s.isControlReady()
+                        && e.findPointerIndex(activePointerId) >= 0) {
+                    s.injectTouch(ScrcpyProtocol.ACTION_MOVE, x, y, streamW, streamH);
+                }
+                return true;
+            case MotionEvent.ACTION_UP:
+            case MotionEvent.ACTION_CANCEL: {
+                int action = e.getActionMasked() == MotionEvent.ACTION_UP
+                        ? ScrcpyProtocol.ACTION_UP : ScrcpyProtocol.ACTION_CANCEL;
+                if (s != null && s.isControlReady()) {
+                    s.injectTouch(action, x, y, streamW, streamH);
+                } else if (action == ScrcpyProtocol.ACTION_UP) {
+                    // Control socket not ready: old shell fallback. Its
+                    // coordinates are display pixels (1920x1080 on the STB),
+                    // so scale from stream pixels by the same aspect ratio.
+                    float scale = 1920f / streamW;
+                    long dur = Math.max(50, System.currentTimeMillis() - downAt);
+                    float dist = Math.abs(x - downX) + Math.abs(y - downY);
+                    if (dist < 16 && dur < 400) {
+                        input("input tap " + (int) (x * scale) + " " + (int) (y * scale));
+                    } else {
+                        input("input swipe " + (int) (downX * scale) + " " + (int) (downY * scale)
+                                + " " + (int) (x * scale) + " " + (int) (y * scale)
+                                + " " + Math.min(dur, 1500));
+                    }
+                }
+                activePointerId = -1;
+                return true;
+            }
         }
         return false;
+    }
+
+    private static int clamp(int v, int min, int max) {
+        return Math.max(min, Math.min(max, v));
     }
 
     private static String shellQuote(String text) {
@@ -330,8 +371,21 @@ public class MirrorActivity extends Activity implements SurfaceHolder.Callback {
         }, "ime-watch").start();
     }
 
+    /** Shell fallback, only while the scrcpy control socket is not ready. */
     private void input(String command) {
         if (inputClient != null) inputClient.sendCommand(command);
+    }
+
+    private void sendKey(int keycode) {
+        ScrcpySession s = session;
+        if (s != null && s.isControlReady()) s.injectKeyPress(keycode);
+        else input("input keyevent " + keycode);
+    }
+
+    private void sendText(String text) {
+        ScrcpySession s = session;
+        if (s != null && s.isControlReady()) s.injectText(text);
+        else input("input text " + shellQuote(text));
     }
 
     @Override
@@ -359,11 +413,12 @@ public class MirrorActivity extends Activity implements SurfaceHolder.Callback {
             try {
                 Identity identity = Identity.loadOrCreate(this);
                 inputClient = new AdbClient(identity, host);
+                if (serverBinary == null) serverBinary = readServerAsset();
                 // No warmUp()/watchTextField() yet: parallel ADB connections
-                // each trigger an Allow dialog on the TV. The stream below is
-                // the single authorization attempt; the IME watcher starts
-                // once frames arrive (i.e. ADB is authorized).
-                startCodec();
+                // each trigger an Allow dialog on the TV. The scrcpy session
+                // below starts with a single authorization attempt; the IME
+                // watcher starts once frames arrive (ADB authorized).
+                startCodec(streamW, streamH);
                 streamLoop(identity);
             } catch (Throwable e) {
                 runOnUiThread(() -> statusView.setText(
@@ -373,39 +428,65 @@ public class MirrorActivity extends Activity implements SurfaceHolder.Callback {
         }, "mirror").start();
     }
 
+    private byte[] readServerAsset() throws Exception {
+        try (java.io.InputStream in = getAssets().open(ScrcpyProtocol.SERVER_ASSET);
+             java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream()) {
+            byte[] buf = new byte[64 * 1024];
+            int n;
+            while ((n = in.read(buf)) >= 0) out.write(buf, 0, n);
+            return out.toByteArray();
+        }
+    }
+
     private void streamLoop(Identity identity) {
         while (running && surfaceReady) {
-            streamClient = new AdbClient(identity, host);
-            streamClient.setListener(msg -> runOnUiThread(() -> statusView.setText(msg)));
-            final boolean[] gotData = {false};
-            streamClient.startScreenStream(new AdbClient.StreamListener() {
-                @Override public void onData(byte[] data) {
-                    if (!gotData[0]) {
-                        gotData[0] = true;
-                        watchTextField(identity);
-                        runOnUiThread(() -> statusView.setText(
-                                "Terhubung — ketuk/geser layar untuk mengontrol STB."));
-                    }
-                    feed(data);
-                }
-                @Override public void onClosed(String error) {}
-            });
-            // startScreenStream blocks until the stream ends (max ~3 min).
+            ScrcpySession current = new ScrcpySession(identity, host, serverBinary,
+                    new ScrcpySession.Listener() {
+                        @Override public void onStatus(String message) {
+                            runOnUiThread(() -> statusView.setText(message));
+                        }
+                        @Override public void onSession(int width, int height) {
+                            streamW = width;
+                            streamH = height;
+                            if (width != codecW || height != codecH) {
+                                restartCodec(width, height);
+                            }
+                        }
+                        @Override public void onPacket(boolean config, boolean keyFrame,
+                                                       long ptsUs, byte[] data) {
+                            feedFrame(config, keyFrame, ptsUs, data);
+                        }
+                        @Override public void onFirstFrame() {
+                            watchTextField(identity);
+                            runOnUiThread(() -> statusView.setText(
+                                    "Terhubung — ketuk/geser layar untuk mengontrol STB."));
+                        }
+                    });
+            session = current;
+            // Blocks until the session ends; no more 3-minute restart.
+            String error = current.run();
+            boolean gotFrames = current.gotFirstFrame();
+            if (session == current) session = null;
             if (running && surfaceReady) {
-                runOnUiThread(() -> statusView.setText(gotData[0]
+                String message = gotFrames
                         ? "Menyambung ulang layar…"
-                        : "Belum terhubung — pastikan ADB STB menyala dan izin debugging di TV disetujui. Mencoba lagi…"));
+                        : "Belum terhubung — pastikan ADB STB menyala dan izin debugging di TV disetujui. Mencoba lagi…";
+                if (error != null && !gotFrames) message = error + " — mencoba lagi…";
+                final String status = message;
+                runOnUiThread(() -> statusView.setText(status));
                 // Back off harder when we never got frames (likely waiting on
                 // ADB authorization) to avoid flooding the TV with dialogs.
-                try { Thread.sleep(gotData[0] ? 600 : 5000); } catch (InterruptedException ignored) {}
-                restartCodec();
+                try { Thread.sleep(gotFrames ? 600 : 5000); } catch (InterruptedException ignored) {}
+                restartCodec(streamW, streamH);
             }
         }
     }
 
     private void stopMirror() {
         running = false;
-        if (streamClient != null) streamClient.stopStream();
+        ScrcpySession current = session;
+        session = null;
+        if (current != null) current.stop();
         stopCodec();
     }
 
@@ -430,126 +511,141 @@ public class MirrorActivity extends Activity implements SurfaceHolder.Callback {
 
     // ---------- H.264 decoding ----------
 
-    private void startCodec() throws Exception {
+    private synchronized void startCodec(int width, int height) throws Exception {
+        codecW = width;
+        codecH = height;
         codec = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_AVC);
         MediaFormat format = MediaFormat.createVideoFormat(
-                MediaFormat.MIMETYPE_VIDEO_AVC, VIDEO_W, VIDEO_H);
+                MediaFormat.MIMETYPE_VIDEO_AVC, width, height);
         // Low-latency decode: don't let the codec buffer frames.
         if (android.os.Build.VERSION.SDK_INT >= 30)
             format.setInteger(MediaFormat.KEY_LOW_LATENCY, 1);
         format.setInteger(MediaFormat.KEY_PRIORITY, 0);
         format.setFloat(MediaFormat.KEY_OPERATING_RATE, 60f);
+        // Keyframes at 4 Mbps can be large; ask for roomy input buffers.
+        format.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 2 * 1024 * 1024);
         codec.configure(format, surfaceView.getHolder().getSurface(), null, 0);
         codec.start();
-        feeder = new Thread(this::drainLoop, "mirror-drain");
-        feeder.setDaemon(true);
-        feeder.start();
+        if (feeder == null || !feeder.isAlive()) {
+            feeder = new Thread(this::drainLoop, "mirror-drain");
+            feeder.setDaemon(true);
+            feeder.start();
+        }
+        synchronized (frameQueue) { frameQueue.notifyAll(); }
     }
 
-    private void restartCodec() {
+    private synchronized void restartCodec(int width, int height) {
         stopCodec();
-        synchronized (nalQueue) { nalQueue.clear(); pending = new byte[0]; }
+        synchronized (frameQueue) { frameQueue.clear(); }
         if (running && surfaceReady) {
-            try { startCodec(); } catch (Throwable ignored) {}
+            try { startCodec(width, height); } catch (Throwable ignored) {}
         }
     }
 
-    private void stopCodec() {
+    private synchronized void stopCodec() {
         MediaCodec c = codec;
         codec = null;
         if (c != null) {
             try { c.stop(); } catch (Throwable ignored) {}
             try { c.release(); } catch (Throwable ignored) {}
         }
+        synchronized (frameQueue) { frameQueue.notifyAll(); }
     }
 
-    /** Split the Annex-B stream into NAL units and queue them for the codec. */
-    private void feed(byte[] data) {
-        synchronized (nalQueue) {
-            byte[] merged = new byte[pending.length + data.length];
-            System.arraycopy(pending, 0, merged, 0, pending.length);
-            System.arraycopy(data, 0, merged, pending.length, data.length);
-            int start = findStartCode(merged, 0);
-            if (start < 0) { pending = merged; return; }
-            int pos = start;
-            while (true) {
-                int next = findStartCode(merged, pos + 3);
-                if (next < 0) break;
-                byte[] nal = new byte[next - pos];
-                System.arraycopy(merged, pos, nal, 0, nal.length);
-                nalQueue.add(nal);
-                pos = next;
-            }
-            pending = new byte[merged.length - pos];
-            System.arraycopy(merged, pos, pending, 0, pending.length);
-            nalQueue.notifyAll();
+    /** Queue one access unit from scrcpy for the decoder. */
+    private void feedFrame(boolean config, boolean keyFrame, long ptsUs, byte[] data) {
+        synchronized (frameQueue) {
+            frameQueue.add(new Frame(data, config, keyFrame, ptsUs));
+            frameQueue.notifyAll();
         }
     }
 
-    private static int nalType(byte[] nal) {
-        int i = 0;
-        while (i < nal.length && nal[i] == 0) i++;
-        if (i >= nal.length || nal[i] != 1 || i + 1 >= nal.length) return -1;
-        return nal[i + 1] & 0x1f;
-    }
-
-    private static int findStartCode(byte[] b, int from) {
-        for (int i = Math.max(0, from); i + 2 < b.length; i++) {
-            if (b[i] == 0 && b[i + 1] == 0 && b[i + 2] == 1) {
-                return (i > 0 && b[i - 1] == 0) ? i - 1 : i;
-            }
+    /**
+     * If the decoder fell behind, skip stale frames up to the newest
+     * keyframe (keeping its config packet) instead of playing old video.
+     * Returns true if frames were dropped without a usable keyframe, in
+     * which case the caller asks the server for a fresh keyframe.
+     */
+    private boolean dropStaleFramesLocked() {
+        if (frameQueue.size() <= 60) return false;
+        java.util.List<Frame> all = new java.util.ArrayList<>(frameQueue);
+        int key = -1;
+        for (int i = all.size() - 1; i >= 0; i--) {
+            if (all.get(i).keyFrame) { key = i; break; }
         }
-        return -1;
+        frameQueue.clear();
+        if (key > 0) {
+            // Keep the config packet right before the keyframe, if present.
+            int from = all.get(key - 1).config ? key - 1 : key;
+            frameQueue.addAll(all.subList(from, all.size()));
+            return false;
+        }
+        if (key == 0) {
+            frameQueue.addAll(all);
+            return false;
+        }
+        // No keyframe queued: P-frames without their references are useless.
+        // Keep only config packets and request a video reset.
+        for (Frame f : all) if (f.config) frameQueue.add(f);
+        return true;
     }
 
     private void drainLoop() {
         MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
-        while (running) {
+        long lastResetAt = 0;
+        while (true) {
             MediaCodec c = codec;
+            if (!running && c == null) return;
             if (c == null) {
-                try { Thread.sleep(100); } catch (InterruptedException ignored) {}
+                synchronized (frameQueue) {
+                    try { frameQueue.wait(200); } catch (InterruptedException ignored) {}
+                }
                 continue;
             }
             try {
-                int inIndex = c.dequeueInputBuffer(10000);
-                if (inIndex >= 0) {
-                    java.util.List<byte[]> batch = new java.util.ArrayList<>();
-                    synchronized (nalQueue) {
-                        while (nalQueue.isEmpty() && running && codec == c) nalQueue.wait(200);
-                        // If we fell behind, skip to the newest keyframe
-                        // instead of playing stale frames (the main lag source).
-                        if (nalQueue.size() > 90) {
-                            java.util.List<byte[]> all = new java.util.ArrayList<>(nalQueue);
-                            nalQueue.clear();
-                            int idr = -1;
-                            for (int i = all.size() - 1; i >= 0; i--) {
-                                if (nalType(all.get(i)) == 5) { idr = i; break; }
-                            }
-                            if (idr >= 0) {
-                                for (int i = Math.max(0, idr - 2); i < all.size(); i++)
-                                    nalQueue.add(all.get(i));
-                            } else {
-                                nalQueue.addAll(all.subList(
-                                        Math.max(0, all.size() - 30), all.size()));
-                            }
-                        }
-                        while (!nalQueue.isEmpty() && batch.size() < 24)
-                            batch.add(nalQueue.poll());
+                Frame frame = null;
+                synchronized (frameQueue) {
+                    boolean needReset = dropStaleFramesLocked();
+                    if (needReset && System.currentTimeMillis() - lastResetAt > 2000) {
+                        lastResetAt = System.currentTimeMillis();
+                        ScrcpySession s = session;
+                        if (s != null) s.resetVideo();
                     }
-                    ByteBuffer input = c.getInputBuffer(inIndex);
-                    if (!batch.isEmpty() && input != null) {
-                        input.clear();
-                        int written = 0;
-                        for (byte[] nal : batch) {
-                            int n = Math.min(nal.length, input.capacity() - written);
-                            if (n <= 0) break;
-                            input.put(nal, 0, n);
-                            written += n;
+                    while (frameQueue.isEmpty() && running && codec == c) {
+                        frameQueue.wait(200);
+                    }
+                    if (codec == c && !frameQueue.isEmpty()) frame = frameQueue.poll();
+                }
+                if (frame != null) {
+                    int inIndex = c.dequeueInputBuffer(10000);
+                    if (inIndex >= 0) {
+                        ByteBuffer input = c.getInputBuffer(inIndex);
+                        if (input != null && frame.data.length <= input.capacity()) {
+                            input.clear();
+                            input.put(frame.data);
+                            int flags = frame.config
+                                    ? MediaCodec.BUFFER_FLAG_CODEC_CONFIG : 0;
+                            long pts = frame.config ? 0
+                                    : frame.ptsUs > 0 ? frame.ptsUs
+                                    : System.nanoTime() / 1000;
+                            c.queueInputBuffer(inIndex, 0, frame.data.length, pts, flags);
+                        } else {
+                            // Oversized access unit: drop it and ask for a
+                            // fresh keyframe rather than feeding a truncated
+                            // frame to the decoder.
+                            c.queueInputBuffer(inIndex, 0, 0, 0, 0);
+                            if (System.currentTimeMillis() - lastResetAt > 2000) {
+                                lastResetAt = System.currentTimeMillis();
+                                ScrcpySession s = session;
+                                if (s != null) s.resetVideo();
+                            }
                         }
-                        c.queueInputBuffer(inIndex, 0, written,
-                                System.nanoTime() / 1000, 0);
                     } else {
-                        c.queueInputBuffer(inIndex, 0, 0, 0, 0);
+                        // No input buffer free: put the frame back at the head
+                        // unless it is already stale.
+                        synchronized (frameQueue) {
+                            if (frameQueue.size() <= 60) frameQueue.addFirst(frame);
+                        }
                     }
                 }
                 int outIndex;
@@ -557,7 +653,7 @@ public class MirrorActivity extends Activity implements SurfaceHolder.Callback {
                     c.releaseOutputBuffer(outIndex, true);
                 }
             } catch (Throwable e) {
-                if (!running) return;
+                if (!running && codec == null) return;
                 try { Thread.sleep(200); } catch (InterruptedException ignored) {}
             }
         }
