@@ -13,6 +13,7 @@ import android.view.SurfaceView;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.Button;
+import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 
@@ -34,6 +35,10 @@ public class MirrorActivity extends Activity implements SurfaceHolder.Callback {
     private AdbClient inputClient;
     private SurfaceView surfaceView;
     private TextView statusView;
+    private LinearLayout keyboardBar;
+    private EditText keyboardInput;
+    private String lastTyped = "";
+    private boolean keyboardAutoShown;
     private MediaCodec codec;
     private volatile boolean running;
     private volatile boolean surfaceReady;
@@ -82,6 +87,59 @@ public class MirrorActivity extends Activity implements SurfaceHolder.Callback {
         int width = getResources().getDisplayMetrics().widthPixels;
         root.addView(surfaceView, new LinearLayout.LayoutParams(width, width * 9 / 16));
         surfaceView.setOnTouchListener(this::onSurfaceTouch);
+
+        keyboardBar = new LinearLayout(this);
+        keyboardBar.setOrientation(LinearLayout.HORIZONTAL);
+        keyboardBar.setGravity(Gravity.CENTER_VERTICAL);
+        keyboardBar.setPadding(dp(12), dp(10), dp(12), dp(2));
+        keyboardBar.setVisibility(View.GONE);
+        keyboardInput = new EditText(this);
+        keyboardInput.setHint("Ketik di sini, langsung terkirim ke STB…");
+        keyboardInput.setHintTextColor(Color.rgb(0x88, 0x88, 0x90));
+        keyboardInput.setTextColor(Color.WHITE);
+        keyboardInput.setSingleLine(true);
+        keyboardInput.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH);
+        GradientDrawable inputBg = new GradientDrawable();
+        inputBg.setColor(Color.rgb(0x24, 0x24, 0x2A));
+        inputBg.setCornerRadius(dp(24));
+        inputBg.setStroke(dp(1), Color.rgb(0x4A, 0x4A, 0x55));
+        keyboardInput.setBackground(inputBg);
+        keyboardInput.setPadding(dp(16), dp(12), dp(16), dp(12));
+        keyboardBar.addView(keyboardInput, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        Button enter = pillButton("⏎ Enter");
+        LinearLayout.LayoutParams enterLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(48));
+        enterLp.setMargins(dp(8), 0, 0, 0);
+        enter.setLayoutParams(enterLp);
+        enter.setPadding(dp(18), 0, dp(18), 0);
+        enter.setOnClickListener(v -> input("input keyevent 66"));
+        keyboardBar.addView(enter);
+        root.addView(keyboardBar);
+        keyboardInput.addTextChangedListener(new android.text.TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence c, int a, int b, int d) {}
+            @Override public void onTextChanged(CharSequence c, int a, int b, int d) {}
+            @Override public void afterTextChanged(android.text.Editable e) {
+                String now = e.toString();
+                if (now.equals(lastTyped)) return;
+                int prefix = 0;
+                while (prefix < Math.min(now.length(), lastTyped.length())
+                        && now.charAt(prefix) == lastTyped.charAt(prefix)) prefix++;
+                int deletions = lastTyped.length() - prefix;
+                if (deletions > 0) {
+                    StringBuilder cmd = new StringBuilder("input keyevent");
+                    for (int i = 0; i < deletions; i++) cmd.append(" 67");
+                    input(cmd.toString());
+                }
+                String added = now.substring(prefix);
+                if (!added.isEmpty()) input("input text " + shellQuote(added));
+                lastTyped = now;
+            }
+        });
+        keyboardInput.setOnEditorActionListener((v, actionId, event) -> {
+            input("input keyevent 66");
+            return true;
+        });
 
         LinearLayout controls = new LinearLayout(this);
         controls.setOrientation(LinearLayout.HORIZONTAL);
@@ -213,6 +271,56 @@ public class MirrorActivity extends Activity implements SurfaceHolder.Callback {
         return false;
     }
 
+    private static String shellQuote(String text) {
+        // input text treats %s as space; quote the rest for the shell.
+        String t = text.replace("%", "%%").replace(" ", "%s")
+                .replace("'", "'\\''");
+        return "'" + t + "'";
+    }
+
+    private void showKeyboardBar(boolean show) {
+        runOnUiThread(() -> {
+            if (show && keyboardBar.getVisibility() != View.VISIBLE) {
+                keyboardAutoShown = true;
+                lastTyped = "";
+                keyboardInput.setText("");
+                keyboardBar.setVisibility(View.VISIBLE);
+                keyboardInput.requestFocus();
+                android.view.inputmethod.InputMethodManager imm =
+                        (android.view.inputmethod.InputMethodManager)
+                                getSystemService(INPUT_METHOD_SERVICE);
+                imm.showSoftInput(keyboardInput,
+                        android.view.inputmethod.InputMethodManager.SHOW_IMPLICIT);
+                statusView.setText("Kolom teks di STB aktif — ketik dari HP.");
+            } else if (!show && keyboardAutoShown
+                    && keyboardBar.getVisibility() == View.VISIBLE) {
+                keyboardAutoShown = false;
+                keyboardBar.setVisibility(View.GONE);
+                android.view.inputmethod.InputMethodManager imm =
+                        (android.view.inputmethod.InputMethodManager)
+                                getSystemService(INPUT_METHOD_SERVICE);
+                imm.hideSoftInputFromWindow(keyboardInput.getWindowToken(), 0);
+            }
+        });
+    }
+
+    /** Poll the STB: when a text field opens there, pop our keyboard up. */
+    private void watchTextField(Identity identity) {
+        new Thread(() -> {
+            boolean last = false;
+            while (running) {
+                String out = new AdbClient(identity, host).shellOutput(
+                        "dumpsys input_method | grep mInputShown");
+                boolean shown = out.contains("mInputShown=true");
+                if (shown != last) {
+                    last = shown;
+                    showKeyboardBar(shown);
+                }
+                try { Thread.sleep(1500); } catch (InterruptedException ignored) {}
+            }
+        }, "ime-watch").start();
+    }
+
     private void input(String command) {
         if (inputClient != null) inputClient.sendCommand(command);
     }
@@ -243,6 +351,7 @@ public class MirrorActivity extends Activity implements SurfaceHolder.Callback {
                 Identity identity = Identity.loadOrCreate(this);
                 inputClient = new AdbClient(identity, host);
                 inputClient.warmUp();
+                watchTextField(identity);
                 startCodec();
                 streamLoop(identity);
             } catch (Throwable e) {

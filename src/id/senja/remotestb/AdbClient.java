@@ -61,6 +61,31 @@ final class AdbClient {
         });
     }
 
+    /** Run a command and return its stdout (blocking; call off UI thread). */
+    String shellOutput(String command) {
+        try {
+            ensureConnected();
+            socket.setSoTimeout(8000);
+            int localId = nextLocalId++;
+            send(OPEN, localId, 0, ("exec:" + command + "\0").getBytes("UTF-8"));
+            StringBuilder sb = new StringBuilder();
+            while (true) {
+                Packet pkt = read();
+                if (pkt.cmd == WRTE) {
+                    send(OKAY, localId, pkt.arg0, new byte[0]);
+                    sb.append(new String(pkt.data, "UTF-8"));
+                } else if (pkt.cmd == CLSE) {
+                    break;
+                }
+            }
+            return sb.toString();
+        } catch (Throwable e) {
+            return "";
+        } finally {
+            closeQuietly();
+        }
+    }
+
     interface StreamListener {
         void onData(byte[] data);
         void onClosed(String error);
