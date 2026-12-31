@@ -11,7 +11,7 @@ rm -rf build && mkdir -p build/classes build/dex build/res
 # resources
 "$BT/aapt2" compile --dir res -o build/res.zip
 "$BT/aapt2" link -o build/unsigned.apk -I "$ANDROID_JAR" \
-  --manifest AndroidManifest.xml --min-sdk-version 26 --target-sdk-version 34 --version-code 46 --version-name 4.16 \
+  --manifest AndroidManifest.xml --min-sdk-version 26 --target-sdk-version 34 --version-code 47 --version-name 4.17 \
   -A assets \
   build/res.zip
 # compile

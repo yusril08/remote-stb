@@ -107,7 +107,7 @@ final class TvClient {
 
                 Proto.Writer req = new Proto.Writer()
                         .stringField(1, "atvremote")
-                        .stringField(2, Identity.CLIENT_NAME);
+                        .stringField(2, identity.clientName());
                 send(outer(10, req));
                 readPairingLoop(s.getInputStream());
             } catch (Throwable e) {

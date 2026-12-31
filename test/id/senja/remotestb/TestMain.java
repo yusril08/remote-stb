@@ -61,6 +61,24 @@ public class TestMain {
         }
         check(sanOk, "cert SAN dNSName");
 
+        // 3b. Unique per-install identity: different CN/SAN and serial per
+        // phone, so the TV keeps both pairings (it stores one per subject).
+        byte[] derA = CertGen.selfSigned(client, "RemoteSTB-HONOR-PTP-N49-3f9a1c");
+        byte[] derB = CertGen.selfSigned(server, "RemoteSTB-Xiaomi-M2007J20CG-77aa02");
+        X509Certificate certA = (X509Certificate) CertificateFactory.getInstance("X.509")
+                .generateCertificate(new ByteArrayInputStream(derA));
+        X509Certificate certB = (X509Certificate) CertificateFactory.getInstance("X.509")
+                .generateCertificate(new ByteArrayInputStream(derB));
+        check(certA.getSubjectX500Principal().getName()
+                .equals("CN=RemoteSTB-HONOR-PTP-N49-3f9a1c"), "unique cert CN A");
+        check(!certA.getSubjectX500Principal().equals(certB.getSubjectX500Principal()),
+                "cert subjects differ between phones");
+        check(!certA.getSerialNumber().equals(certB.getSerialNumber()),
+                "cert serials differ");
+        // Migration re-issue keeps the same keypair (ADB auth survives).
+        check(Arrays.equals(certA.getPublicKey().getEncoded(),
+                client.getPublic().getEncoded()), "re-issued cert keeps keypair");
+
         // 4. Pairing secret matches reference formula computed independently
         RSAPublicKey ck = (RSAPublicKey) client.getPublic();
         RSAPublicKey sk = (RSAPublicKey) server.getPublic();

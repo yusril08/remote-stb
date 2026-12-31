@@ -40,7 +40,7 @@ final class CertGen {
 
         byte[] tbs = seq(concat(
                 tagged(0, integer(BigInteger.valueOf(2))),          // version v3
-                integer(BigInteger.valueOf(1000)),                  // serial
+                integer(randomSerial()),                            // serial
                 algId,
                 name,                                               // issuer
                 validity,
@@ -56,6 +56,16 @@ final class CertGen {
         byte[] bitString = concat(new byte[]{0x03}, length(signature.length + 1),
                 new byte[]{0x00}, signature);
         return seq(concat(tbs, algId, bitString));
+    }
+
+    /** Random positive serial: a fixed serial plus a shared CN made every
+     *  installation's certificate look like the same client to the TV. */
+    private static BigInteger randomSerial() {
+        byte[] bytes = new byte[8];
+        new java.security.SecureRandom().nextBytes(bytes);
+        bytes[0] &= 0x7f; // keep positive
+        BigInteger serial = new BigInteger(bytes);
+        return serial.signum() == 0 ? BigInteger.ONE : serial;
     }
 
     private static byte[] name(String cn) {
