@@ -100,6 +100,7 @@ public class MainActivity extends Activity implements TvClient.Listener {
     private TextView keyboardDeviceLabel;
     private boolean keyboardOpen;
     private boolean mirrorWasOpen;
+    private long ignoreKeyboardUntil;
     private boolean suppressWatcher;
     private String lastSyncedText = "";
 
@@ -463,6 +464,9 @@ public class MainActivity extends Activity implements TvClient.Listener {
         // text field auto-opened the keyboard screen behind the mirror.
         if (mirrorWasOpen) {
             mirrorWasOpen = false;
+            // The TV field may still be active; don't bounce back to the
+            // keyboard screen right after closing the mirror.
+            ignoreKeyboardUntil = System.currentTimeMillis() + 15000;
             if (keyboardOpen) hideKeyboardScreen();
         }
         if (!keyboardOpen) {
@@ -653,7 +657,8 @@ public class MainActivity extends Activity implements TvClient.Listener {
     public void onKeyboardRequested(String value, String label) {
         // TV focused a text field: open the live keyboard like Google TV does.
         ui.post(() -> {
-            if (client != null && client.isReady() && !keyboardOpen && !mirrorWasOpen) {
+            if (client != null && client.isReady() && !keyboardOpen && !mirrorWasOpen
+                    && System.currentTimeMillis() > ignoreKeyboardUntil) {
                 showKeyboardScreen(value, label);
             }
         });
