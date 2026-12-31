@@ -163,6 +163,20 @@ public class MainActivity extends Activity implements TvClient.Listener {
         }, "identity").start();
     }
 
+    /** Fully exit: stop keep-alive service/notification and all connections. */
+    private void exitApp() {
+        ui.removeCallbacks(watchdogTask);
+        ui.removeCallbacks(reconnectTask);
+        pairingInProgress = false;
+        remoteConnected = false;
+        stopDiscovery();
+        stopRecording(true);
+        if (client != null) client.close();
+        if (adbClient != null) adbClient.close();
+        try { stopService(new Intent(this, KeepAliveService.class)); } catch (Throwable ignored) {}
+        finishAndRemoveTask();
+    }
+
     @Override
     protected void onDestroy() {
         stopDiscovery();
@@ -416,6 +430,28 @@ public class MainActivity extends Activity implements TvClient.Listener {
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
         row2Lp.topMargin = dp(14);
         root.addView(row2, row2Lp);
+
+        // Exit: fully quit the app (service, notification, connections)
+        LinearLayout exitRow = new LinearLayout(this);
+        exitRow.setGravity(Gravity.CENTER);
+        TextView exitButton = new TextView(this);
+        exitButton.setText("✕  Exit");
+        exitButton.setTextColor(Color.rgb(0xff, 0x8a, 0x80));
+        exitButton.setTextSize(15);
+        exitButton.setGravity(Gravity.CENTER);
+        GradientDrawable exitBg = new GradientDrawable();
+        exitBg.setColor(Color.TRANSPARENT);
+        exitBg.setCornerRadius(dp(24));
+        exitBg.setStroke(dp(1), Color.rgb(0x8a, 0x4a, 0x44));
+        exitButton.setBackground(exitBg);
+        exitButton.setPadding(dp(28), dp(10), dp(28), dp(10));
+        exitButton.setOnClickListener(v -> exitApp());
+        exitRow.addView(exitButton);
+        LinearLayout.LayoutParams exitLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        exitLp.topMargin = dp(18);
+        exitLp.bottomMargin = dp(6);
+        root.addView(exitRow, exitLp);
 
         ScrollView scroll = new ScrollView(this);
         scroll.setFillViewport(true);

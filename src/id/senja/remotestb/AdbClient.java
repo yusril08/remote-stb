@@ -250,6 +250,11 @@ final class AdbClient {
         return buf;
     }
 
+    /** Close the ADB connection (used when exiting the app). */
+    public synchronized void close() {
+        closeQuietly();
+    }
+
     private void closeQuietly() {
         shellLocalId = 0;
         try { if (socket != null) socket.close(); } catch (Throwable ignored) {}
