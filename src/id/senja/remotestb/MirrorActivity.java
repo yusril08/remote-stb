@@ -26,7 +26,7 @@ import java.util.ArrayDeque;
  * is restarted automatically while this screen is open.
  */
 public class MirrorActivity extends Activity implements SurfaceHolder.Callback {
-    private static final int VIDEO_W = 640, VIDEO_H = 360;
+    private static final int VIDEO_W = 1280, VIDEO_H = 720;
     private static final int STB_W = 1920, STB_H = 1080;
 
     private String host;
@@ -93,14 +93,17 @@ public class MirrorActivity extends Activity implements SurfaceHolder.Callback {
         root.addView(controls);
 
         LinearLayout dpad = new LinearLayout(this);
-        dpad.setOrientation(LinearLayout.HORIZONTAL);
+        dpad.setOrientation(LinearLayout.VERTICAL);
         dpad.setGravity(Gravity.CENTER);
-        dpad.setPadding(dp(12), 0, dp(12), dp(12));
-        dpad.addView(controlButton("←", () -> input("input keyevent 21")));
-        dpad.addView(controlButton("↑", () -> input("input keyevent 19")));
-        dpad.addView(controlButton("OK", () -> input("input keyevent 23")));
-        dpad.addView(controlButton("↓", () -> input("input keyevent 20")));
-        dpad.addView(controlButton("→", () -> input("input keyevent 22")));
+        dpad.setPadding(0, dp(6), 0, dp(10));
+        dpad.addView(dpadRow(spacer(),
+                roundButton("↑", false, () -> input("input keyevent 19")), spacer()));
+        dpad.addView(dpadRow(
+                roundButton("←", false, () -> input("input keyevent 21")),
+                roundButton("OK", true, () -> input("input keyevent 23")),
+                roundButton("→", false, () -> input("input keyevent 22"))));
+        dpad.addView(dpadRow(spacer(),
+                roundButton("↓", false, () -> input("input keyevent 20")), spacer()));
         root.addView(dpad);
 
         TextView hint = new TextView(this);
@@ -118,11 +121,61 @@ public class MirrorActivity extends Activity implements SurfaceHolder.Callback {
         b.setText(text);
         b.setAllCaps(false);
         b.setTextColor(Color.WHITE);
-        GradientDrawable bg = new GradientDrawable();
-        bg.setColor(Color.rgb(0x2C, 0x2C, 0x30));
-        bg.setCornerRadius(dp(20));
+        b.setTextSize(15);
+        b.setTypeface(null, android.graphics.Typeface.BOLD);
+        b.setStateListAnimator(null);
+        GradientDrawable bg = new GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                new int[]{Color.rgb(0x3A, 0x3A, 0x42), Color.rgb(0x24, 0x24, 0x2A)});
+        bg.setCornerRadius(dp(24));
+        bg.setStroke(dp(1), Color.rgb(0x4A, 0x4A, 0x55));
         b.setBackground(bg);
+        b.setElevation(dp(3));
         return b;
+    }
+
+    private Button roundButton(String text, boolean primary, Runnable action) {
+        Button b = new Button(this);
+        b.setText(text);
+        b.setAllCaps(false);
+        b.setTextColor(Color.WHITE);
+        b.setTextSize(primary ? 16 : 20);
+        b.setTypeface(null, android.graphics.Typeface.BOLD);
+        b.setStateListAnimator(null);
+        b.setPadding(0, 0, 0, 0);
+        GradientDrawable bg;
+        if (primary) {
+            bg = new GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT,
+                    new int[]{Color.rgb(0x5B, 0x5B, 0xD6), Color.rgb(0x8B, 0x5C, 0xF6)});
+        } else {
+            bg = new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
+                    new int[]{Color.rgb(0x3A, 0x3A, 0x42), Color.rgb(0x24, 0x24, 0x2A)});
+            bg.setStroke(dp(1), Color.rgb(0x4A, 0x4A, 0x55));
+        }
+        bg.setShape(GradientDrawable.OVAL);
+        b.setBackground(bg);
+        b.setElevation(dp(4));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(68), dp(68));
+        lp.setMargins(dp(5), dp(5), dp(5), dp(5));
+        b.setLayoutParams(lp);
+        b.setOnClickListener(v -> action.run());
+        return b;
+    }
+
+    private View spacer() {
+        View v = new View(this);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(68), dp(68));
+        lp.setMargins(dp(5), dp(5), dp(5), dp(5));
+        v.setLayoutParams(lp);
+        return v;
+    }
+
+    private LinearLayout dpadRow(View... views) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER);
+        for (View v : views) row.addView(v);
+        return row;
     }
 
     private Button controlButton(String text, Runnable action) {
