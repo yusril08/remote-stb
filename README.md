@@ -1,5 +1,7 @@
 # Remote STB
 
+<img src="docs/screenshot.jpg" width="300" alt="Tampilan Remote STB">
+
 Aplikasi remote Android TV / Google TV mandiri (tanpa harus membuka aplikasi
 Google TV), dengan tampilan seperti remote di aplikasi Google TV: D-pad besar,
 tombol OK di tengah, back/home/mic, mute/volume, power, keyboard, dan voice.
